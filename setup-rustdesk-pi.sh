@@ -10,7 +10,8 @@
 #
 # What it does (install-if-missing, so it adapts to whatever image you flashed):
 #   1. Prompts for server IP / relay / key / password (or reads them from env vars)
-#   2. Installs the native Raspberry Pi "PIXEL" desktop if absent, then forces the
+#   2. Installs the native Raspberry Pi "PIXEL" desktop if absent (raspberrypi-ui-mods
+#      on Bookworm, rpd-x-core + theme + preferences on Trixie+), then forces the
 #      X11 backend (raspi-config do_wayland W1). Same look as the Wayland desktop, but
 #      reliable for RustDesk — Wayland capture is experimental and black-screens headless.
 #   3. LightDM auto-login of the primary user into the X11 session on :0
@@ -28,6 +29,13 @@
 # Re-runnable: yes (idempotent). A reboot is required at the end.
 #
 set -euo pipefail
+
+# SSH from macOS forwards LC_CTYPE=UTF-8, a locale Debian doesn't have, so every
+# perl/apt call spams "Setting locale failed". C.UTF-8 always exists; use it for
+# this run only when the inherited locale is broken (nothing system-wide changes).
+if [[ "$(locale 2>&1 >/dev/null || true)" == *"Cannot set"* ]]; then
+  export LC_ALL=C.UTF-8
+fi
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Values — prompted if unset, or pass them as environment variables for an
@@ -219,17 +227,49 @@ printf '    user=%s   rendezvous=%s   relay=%s   api=%s\n' \
 
 # ── Step 1: install the native Raspberry Pi desktop (PIXEL) if missing, X11 ────
 log "Ensuring the Raspberry Pi desktop is installed and on the X11 backend…"
-need=()
-for p in xserver-xorg xinit lightdm raspberrypi-ui-mods; do
-  dpkg -s "$p" &>/dev/null || need+=("$p")
-done
+# The desktop meta-package was renamed in Trixie (Debian 13). Bookworm and older ship
+# one `raspberrypi-ui-mods`. Trixie+ dropped it for split `rpd-*` meta-packages, where
+# rpd-x-core is the X11/Openbox desktop (it provides the `rpd-x` session that
+# raspi-config do_wayland W1 selects). We deliberately skip rpd-utilities: it pulls
+# in piwiz, the first-boot wizard, which would pop up on every auto-login.
+DESKTOP_LEGACY=(raspberrypi-ui-mods)
+DESKTOP_RPD=(rpd-x-core rpd-theme rpd-preferences)
+os_codename="$(sed -n 's/^VERSION_CODENAME=//p' /etc/os-release 2>/dev/null | tr -d '"' || true)"
+case "$os_codename" in
+  buster|bullseye|bookworm) desktop_pkgs=("${DESKTOP_LEGACY[@]}") ;;
+  *)                        desktop_pkgs=("${DESKTOP_RPD[@]}") ;;
+esac
+pkg_installed() { dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q 'install ok installed'; }
+apt_has()       { apt-cache policy "$1" 2>/dev/null | grep -q 'Candidate: [^(]'; }   # has an install candidate
+missing_desktop_pkgs() {
+  need=()
+  local p
+  for p in xserver-xorg xinit lightdm "${desktop_pkgs[@]}"; do
+    pkg_installed "$p" || need+=("$p")
+  done
+}
+missing_desktop_pkgs
 if ((${#need[@]})); then
-  log "Installing desktop stack: ${need[*]}  (this is the big download on a Lite image)"
-  echo "lightdm shared/default-x-display-manager select lightdm" | debconf-set-selections
+  log "Refreshing package lists…"
   apt-get update -y
-  DEBIAN_FRONTEND=noninteractive apt-get install -y "${need[@]}"
+  # Trust the archive over the codename guess: if the chosen meta-package isn't
+  # offered here (e.g. an odd/upgraded image), switch to the other naming scheme.
+  if ! apt_has "${desktop_pkgs[0]}"; then
+    if [[ "${desktop_pkgs[0]}" == "${DESKTOP_RPD[0]}" ]]; then alt=("${DESKTOP_LEGACY[@]}"); else alt=("${DESKTOP_RPD[@]}"); fi
+    apt_has "${alt[0]}" || die "Neither '${DESKTOP_RPD[0]}' nor '${DESKTOP_LEGACY[0]}' is available from apt. Is the Raspberry Pi archive (archive.raspberrypi.com) in your apt sources?"
+    warn "'${desktop_pkgs[0]}' is not available on this release — using '${alt[*]}' instead."
+    desktop_pkgs=("${alt[@]}")
+    missing_desktop_pkgs
+  fi
+  if ((${#need[@]})); then
+    log "Installing desktop stack: ${need[*]}  (this is the big download on a Lite image)"
+    echo "lightdm shared/default-x-display-manager select lightdm" | debconf-set-selections
+    DEBIAN_FRONTEND=noninteractive apt-get install -y "${need[@]}"
+  else
+    log "Desktop stack already present — skipping install."
+  fi
 else
-  log "Desktop stack already present — skipping install."
+  log "Desktop stack already present (${desktop_pkgs[*]}) — skipping install."
 fi
 # Force the X11 backend (identical PIXEL look, but RustDesk-reliable) + desktop autologin.
 if command -v raspi-config &>/dev/null; then

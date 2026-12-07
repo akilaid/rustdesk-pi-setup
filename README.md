@@ -213,5 +213,6 @@ Every change is additive and file-scoped:
   `/etc/systemd/system/rustdesk.service.d/10-after-dm.conf`.
 - Remove the `video=…` token from `/boot/firmware/cmdline.txt`
   (a backup `*.bak.rustdesk` is saved on first edit).
-- `sudo apt purge raspberrypi-ui-mods` to remove the desktop, if desired.
+- To remove the desktop, if desired: `sudo apt purge raspberrypi-ui-mods` (Bookworm)
+  or `sudo apt purge rpd-x-core rpd-theme rpd-preferences` (Trixie and newer).
 - `sudo systemctl disable --now rustdesk` to stop RustDesk.
